@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package psu_lock;
+
+service LockService {
+  rpc RecvRequest (LockRequest) returns (LockReply) {}
+  rpc NodeLeave   (LeaveRequest) returns (LeaveReply) {}
+}
+
+message LockRequest {
+  uint32 lockno = 1;
+  int32 seqno   = 2;
+  int32 node_id = 3;
+}
+
+message LockReply {
+  bool granted = 1;
+}
+
+message LeaveRequest {
+  int32 node_id = 1;
+}
+
+message LeaveReply {
+  bool ack = 1;
+}

@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package psu_dsm;
+
+// last line of node_list.txt is the directory server node
+service DirectoryService {
+  rpc RegisterRegion (RegisterRequest) returns (RegisterReply) {}
+  rpc ReadFault      (FaultRequest)    returns (FaultReply) {}
+  rpc WriteFault     (FaultRequest)    returns (FaultReply) {}
+  rpc WorkerExit     (ExitRequest)     returns (ExitReply) {}
+}
+
+// runs on each worker node
+service WorkerDsmService {
+  rpc Downgrade  (CoherenceRequest) returns (CoherenceReply) {}
+  rpc Invalidate (CoherenceRequest) returns (CoherenceReply) {}
+}
+
+message RegisterRequest {
+  string region_name = 1;
+  uint64 size        = 2;
+  bytes initial_data = 3;
+}
+
+message RegisterReply {
+  uint64 size = 1;
+}
+
+message FaultRequest {
+  string region_name = 1;
+  uint32 page_idx    = 2;
+  int32  node_id     = 3;
+}
+
+message FaultReply {
+  bytes data    = 1;
+  int32 version = 2;
+}
+
+message CoherenceRequest {
+  string region_name      = 1;
+  uint32 page_idx         = 2;
+  int32  expected_version = 3;
+}
+
+message CoherenceReply {
+  bytes data = 1;
+}
+
+message DirtyPage {
+  string region_name = 1;
+  uint32 page_idx    = 2;
+  bytes  data        = 3;
+}
+
+message ExitRequest {
+  int32 node_id            = 1;
+  repeated DirtyPage pages = 2;
+}
+
+message ExitReply {
+  bool ack = 1;
+}
