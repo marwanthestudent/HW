@@ -150,17 +150,27 @@ std::string trim(const std::string &s) {
 
 void load_nodes_config() {
 
-    const char *env_file = std::getenv("PSU_NODES_FILE");
-    std::string filename = env_file ? env_file : "node_list.txt";
-    std::ifstream in(filename);
-    if (!in.is_open() && !env_file) {
-        filename = "../node_list.txt";
-        in.open(filename);
-    }
-    if (!in.is_open()) {
-        std::cerr << "Cannot open " << filename << "\n";
-        std::exit(EXIT_FAILURE);
-    }
+	const char* env_file = std::getenv("PSU_NODES_FILE");
+	std::ifstream in;
+	std::string filename;
+
+	if (env_file) {
+	    filename = env_file;
+	    in.open(filename);
+	} else {
+	    for (const char* path : {"node_list.txt", "../node_list.txt", "../../node_list.txt"}) {
+		in.open(path);
+		if (in.is_open()) {
+		    filename = path;
+		    break;
+		}
+	    }
+	}
+
+	if (!in.is_open()) {
+	    std::cerr << "Cannot open node_list.txt\n";
+	    std::exit(EXIT_FAILURE); // use `return 1;` in dsm_directory.cc
+	}
 
     std::string line;
     int id = 0;

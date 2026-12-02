@@ -146,9 +146,59 @@ class WorkerDsmServiceImpl final : public WorkerDsmService::Service {
 };
 
 static WorkerDsmServiceImpl g_worker_service;
+struct PendingFault {
+    std::mutex mtx;
+    std::condition_variable cv_req;
+    std::condition_variable cv_done;
+    bool has_work = false;
+    bool done = false;
+    std::string region_name;
+    uint32_t page_idx = 0;
+    bool is_write = false;
+    FaultReply reply;
+};
+
+static PendingFault g_fault_worker_state;
+static std::once_flag g_fault_worker_once;
+
+static void fault_worker_loop() {
+    while (true) {
+        std::unique_lock<std::mutex> lk(g_fault_worker_state.mtx);
+        g_fault_worker_state.cv_req.wait(
+            lk, [] { return g_fault_worker_state.has_work; });
+
+        FaultRequest req;
+        req.set_region_name(g_fault_worker_state.region_name);
+        req.set_page_idx(g_fault_worker_state.page_idx);
+        req.set_node_id(g_my_id);
+        bool is_write = g_fault_worker_state.is_write;
+        lk.unlock();
+
+        FaultReply reply;
+        while (true) {
+            ClientContext ctx;
+            Status st = is_write ? g_dir_stub->WriteFault(&ctx, req, &reply)
+                                 : g_dir_stub->ReadFault(&ctx, req, &reply);
+            if (st.ok())
+                break;
+            if (st.error_code() == grpc::StatusCode::UNAVAILABLE) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            std::cerr << "[dsm] Fault RPC failed: " << st.error_message() << "\n";
+            std::abort();
+        }
+
+        lk.lock();
+        g_fault_worker_state.reply = std::move(reply);
+        g_fault_worker_state.has_work = false;
+        g_fault_worker_state.done = true;
+        g_fault_worker_state.cv_done.notify_one();
+    }
+}
 
 // SIGSEGV handler: intercepts reads/writes to protected DSM pages
-static void dsm_sigsegv_handler(int /*sig*/, siginfo_t *info, void *uctx) {
+static void dsm_sigsegv_handler(int, siginfo_t *info, void *uctx) {
     uintptr_t fault_addr = reinterpret_cast<uintptr_t>(info->si_addr);
 
     std::string region_name;
@@ -165,24 +215,22 @@ static void dsm_sigsegv_handler(int /*sig*/, siginfo_t *info, void *uctx) {
     ucontext_t *uc = static_cast<ucontext_t *>(uctx);
     bool is_write = (uc->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;
 
-    FaultRequest req;
-    req.set_region_name(region_name);
-    req.set_page_idx(page_idx);
-    req.set_node_id(g_my_id);
+    std::call_once(g_fault_worker_once, []() {
+        std::thread(fault_worker_loop).detach();
+    });
 
     FaultReply reply;
-    while (true) {
-        ClientContext ctx;
-        Status st = is_write ? g_dir_stub->WriteFault(&ctx, req, &reply)
-                             : g_dir_stub->ReadFault(&ctx, req, &reply);
-        if (st.ok())
-            break;
-        if (st.error_code() == grpc::StatusCode::UNAVAILABLE) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            continue;
-        }
-        std::cerr << "[dsm] Fault RPC failed: " << st.error_message() << "\n";
-        std::abort();
+    {
+        std::unique_lock<std::mutex> lk(g_fault_worker_state.mtx);
+        g_fault_worker_state.region_name = region_name;
+        g_fault_worker_state.page_idx = page_idx;
+        g_fault_worker_state.is_write = is_write;
+        g_fault_worker_state.done = false;
+        g_fault_worker_state.has_work = true;
+        g_fault_worker_state.cv_req.notify_one();
+        g_fault_worker_state.cv_done.wait(
+            lk, [] { return g_fault_worker_state.done; });
+        reply = std::move(g_fault_worker_state.reply);
     }
 
     {
@@ -267,20 +315,36 @@ static void dsm_shutdown() {
         g_worker_server->Shutdown(std::chrono::system_clock::now() +
                                   std::chrono::milliseconds(200));
     }
+
+    //fixes hang for seq-consistency 
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(0);
 }
 
 static void start_dsm_runtime() {
-    const char *env_file = std::getenv("PSU_NODES_FILE");
-    std::string filename = env_file ? env_file : "node_list.txt";
-    std::ifstream in(filename);
-    if (!in.is_open() && !env_file) {
-        filename = "../node_list.txt";
-        in.open(filename);
-    }
-    if (!in.is_open()) {
-        std::cerr << "Cannot open " << filename << "\n";
-        std::exit(EXIT_FAILURE);
-    }
+
+	const char* env_file = std::getenv("PSU_NODES_FILE");
+	std::ifstream in;
+	std::string filename;
+
+	if (env_file) {
+	    filename = env_file;
+	    in.open(filename);
+	} else {
+	    for (const char* path : {"node_list.txt", "../node_list.txt", "../../node_list.txt"}) {
+		in.open(path);
+		if (in.is_open()) {
+		    filename = path;
+		    break;
+		}
+	    }
+	}
+
+	if (!in.is_open()) {
+	    std::cerr << "Cannot open node_list.txt\n";
+	    std::exit(EXIT_FAILURE); // use `return 1;` in dsm_directory.cc
+	}
 
     std::vector<std::string> lines;
     std::string line;
@@ -343,7 +407,7 @@ static void start_dsm_runtime() {
     struct sigaction sa;
     std::memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = dsm_sigsegv_handler;
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, nullptr) != 0) {
         perror("[dsm] sigaction");
@@ -411,6 +475,25 @@ static void add_local_region(const std::string &name, void *base_ptr,
 
 extern "C" {
 
+static void install_sigsegv_handler() {
+    static char alt_stack[65536];
+    stack_t ss;
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    ss.ss_flags = 0;
+    sigaltstack(&ss, nullptr);
+
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = dsm_sigsegv_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, nullptr) != 0) {
+        perror("[dsm] sigaction");
+        std::exit(EXIT_FAILURE);
+    }
+}
+
 void psu_dsm_register_datasegment(void *psu_ds_start, size_t psu_ds_size) {
     ensure_dsm_started();
 
@@ -421,6 +504,7 @@ void psu_dsm_register_datasegment(void *psu_ds_start, size_t psu_ds_size) {
 
     register_with_directory(name, aligned_size, psu_ds_start);
     add_local_region(name, psu_ds_start, aligned_size);
+    install_sigsegv_handler();
 }
 
 psu_dsm_ptr_t psu_dsm_malloc(char *name, size_t size) {
